@@ -498,4 +498,391 @@
       });
 
       const discount = Math.max(0, Number(document.getElementById("docDiscount").value) || 0);
-      const grandTotal = Math.max(0, works
+      const grandTotal = Math.max(0, worksTotal + materialsTotal - discount);
+      return { works, materials, worksTotal, materialsTotal, discount, grandTotal };
+    }
+
+    function recalcTotals() {
+      const t = calcTotals();
+      document.getElementById("sumWorks").textContent = fmtMoney(t.worksTotal);
+      document.getElementById("sumMaterials").textContent = fmtMoney(t.materialsTotal);
+      document.getElementById("sumDiscount").textContent = t.discount > 0 ? "−" + fmtMoney(t.discount) : "0 ₽";
+      document.getElementById("sumGrand").textContent = fmtMoney(t.grandTotal);
+    }
+
+    function resetDocForm() {
+      document.getElementById("docClient").value = "";
+      document.getElementById("docComment").value = "";
+      document.getElementById("docDiscount").value = "0";
+      state.selectedQty = {};
+      state.materials = [];
+      renderDocWorks();
+      renderMaterials();
+      recalcTotals();
+    }
+
+    // --- ГЕНЕРАЦИЯ И ОТПРАВКА PDF (СЧЕТ / КП) ---
+    function createAndShareDocPDF() {
+      const t = calcTotals();
+      if (t.works.length === 0 && t.materials.length === 0) {
+        toast("Добавьте хотя бы одну работу или материал");
+        return;
+      }
+
+      const now = new Date();
+      const dateStr = now.toLocaleDateString("ru-RU");
+      const docId = (state.docType === "КП" ? "KP-" : "INV-") + now.getTime().toString().slice(-6);
+      const client = document.getElementById("docClient").value.trim();
+      const comment = document.getElementById("docComment").value.trim();
+
+      const docRecord = {
+        id: docId,
+        date: dateStr,
+        type: state.docType,
+        client,
+        comment,
+        works: t.works,
+        materials: t.materials,
+        worksTotal: t.worksTotal,
+        materialsTotal: t.materialsTotal,
+        discount: t.discount,
+        grandTotal: t.grandTotal
+      };
+
+      state.queue.push(docRecord);
+      state.history.unshift(docRecord);
+      persist();
+
+      const kpDays = Number(state.settings.kp_days) || 3;
+      const titleText = state.docType === "КП"
+        ? `Коммерческое предложение № ${docId}`
+        : `Счет на оплату № ${docId}`;
+
+      const content = [
+        { text: titleText, style: "header" },
+        { text: `Дата: ${dateStr}`, style: "sub" },
+        buildExecutorHeaderBlock()
+      ];
+
+      if (client) content.push({ text: `Клиент / Объект: ${client}`, margin: [0, 0, 0, 6] });
+      if (state.docType === "КП") {
+        content.push({ text: `Предложение действительно в течение ${kpDays} дн. со дня формирования.`, italics: true, color: "#555555", margin: [0, 0, 0, 10] });
+      }
+
+      if (t.works.length > 0) {
+        content.push({ text: "Выполненные / планируемые работы", style: "section" });
+        const body = [[
+          { text: "№", bold: true },
+          { text: "Наименование", bold: true },
+          { text: "Ед.", bold: true },
+          { text: "Кол-во", bold: true, alignment: "right" },
+          { text: "Цена", bold: true, alignment: "right" },
+          { text: "Сумма", bold: true, alignment: "right" }
+        ]];
+        t.works.forEach((w, i) => {
+          body.push([
+            String(i + 1),
+            w.name,
+            w.unit,
+            { text: String(w.qty), alignment: "right" },
+            { text: w.price.toLocaleString("ru-RU"), alignment: "right" },
+            { text: (w.qty * w.price).toLocaleString("ru-RU"), alignment: "right" }
+          ]);
+        });
+        content.push({
+          table: { headerRows: 1, widths: [20, "*", 35, 42, 55, 62], body },
+          layout: "lightHorizontalLines",
+          margin: [0, 4, 0, 10]
+        });
+      }
+
+      if (t.materials.length > 0) {
+        content.push({ text: "Материалы", style: "section" });
+        const body = [[
+          { text: "№", bold: true },
+          { text: "Наименование", bold: true },
+          { text: "Ед.", bold: true },
+          { text: "Кол-во", bold: true, alignment: "right" },
+          { text: "Цена", bold: true, alignment: "right" },
+          { text: "Сумма", bold: true, alignment: "right" }
+        ]];
+        t.materials.forEach((m, i) => {
+          body.push([
+            String(i + 1),
+            m.name,
+            m.unit,
+            { text: String(m.qty), alignment: "right" },
+            { text: m.price.toLocaleString("ru-RU"), alignment: "right" },
+            { text: (m.qty * m.price).toLocaleString("ru-RU"), alignment: "right" }
+          ]);
+        });
+        content.push({
+          table: { headerRows: 1, widths: [20, "*", 35, 42, 55, 62], body },
+          layout: "lightHorizontalLines",
+          margin: [0, 4, 0, 10]
+        });
+      }
+
+      const totalsBlock = [];
+      if (t.worksTotal > 0) totalsBlock.push({ text: `Итого работы: ${fmtMoney(t.worksTotal)}`, alignment: "right" });
+      if (t.materialsTotal > 0) totalsBlock.push({ text: `Итого материалы: ${fmtMoney(t.materialsTotal)}`, alignment: "right" });
+      if (t.discount > 0) totalsBlock.push({ text: `Скидка: −${fmtMoney(t.discount)}`, alignment: "right", color: "#b00020" });
+      totalsBlock.push({ text: `ИТОГО К ОПЛАТЕ: ${fmtMoney(t.grandTotal)}`, alignment: "right", bold: true, fontSize: 13, margin: [0, 6, 0, 0] });
+      content.push({ stack: totalsBlock, margin: [0, 6, 0, 10] });
+
+      if (comment) {
+        content.push({ text: `Примечание: ${comment}`, fontSize: 10, color: "#444444" });
+      }
+
+      const docDef = {
+        content,
+        defaultStyle: { font: "Roboto", fontSize: 10 },
+        styles: {
+          header: { fontSize: 15, bold: true },
+          sub: { fontSize: 10, color: "#555555", margin: [0, 2, 0, 4] },
+          section: { fontSize: 11, bold: true, margin: [0, 8, 0, 2] }
+        }
+      };
+
+      const fileName = `${state.docType}_${docId}.pdf`;
+      sharePdfMake(docDef, fileName, titleText);
+    }
+
+    // --- ВКЛАДКА 2: ПРАЙС-ЛИСТ ---
+    function renderPriceEditor() {
+      const q = (document.getElementById("priceSearch").value || "").toLowerCase().trim();
+      const container = document.getElementById("priceEditorList");
+      const filtered = state.priceList.filter(i =>
+        !q || i.name.toLowerCase().includes(q) || (i.category || "").toLowerCase().includes(q)
+      );
+
+      if (filtered.length === 0) {
+        container.innerHTML = '<p style="color:var(--muted);font-size:14px;">Ничего не найдено</p>';
+        return;
+      }
+
+      container.innerHTML = filtered.map(item => `
+        <div class="price-row ${item.active === false ? "inactive" : ""}">
+          <div class="work-name">${escapeHtml(item.name)}</div>
+          <div class="work-meta">${escapeHtml(item.category || "Прочее")} · ${fmtMoney(item.price)} / ${escapeHtml(item.unit)}</div>
+          <div class="row-actions">
+            <button class="btn btn-secondary btn-sm" onclick="editPrice('${item.id}')">Цена</button>
+            <button class="btn btn-secondary btn-sm" onclick="toggleActive('${item.id}')">${item.active === false ? "Показать" : "Скрыть"}</button>
+            <button class="btn btn-danger btn-sm" onclick="deletePriceItem('${item.id}')">Удалить</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function addPriceItem() {
+      const category = document.getElementById("newCat").value.trim() || "Прочее";
+      const name = document.getElementById("newName").value.trim();
+      const unit = document.getElementById("newUnit").value.trim() || "шт.";
+      const price = Number(document.getElementById("newPrice").value) || 0;
+      if (!name) { toast("Введите наименование работы"); return; }
+
+      state.priceList.push({
+        id: "w" + Date.now().toString().slice(-6),
+        category, name, unit, price, active: true
+      });
+      state.priceDirty = true;
+      persist();
+      document.getElementById("newName").value = "";
+      document.getElementById("newPrice").value = "";
+      renderPriceEditor();
+      toast("Услуга добавлена");
+    }
+
+    function editPrice(id) {
+      const item = state.priceList.find(i => i.id === id);
+      if (!item) return;
+      const val = prompt(`Новая цена для «${item.name}» (₽):`, item.price);
+      if (val === null) return;
+      const num = Number(String(val).replace(",", "."));
+      if (isNaN(num) || num < 0) { toast("Некорректная цена"); return; }
+      item.price = num;
+      state.priceDirty = true;
+      persist();
+      renderPriceEditor();
+    }
+
+    function toggleActive(id) {
+      const item = state.priceList.find(i => i.id === id);
+      if (!item) return;
+      item.active = item.active === false ? true : false;
+      state.priceDirty = true;
+      persist();
+      renderPriceEditor();
+    }
+
+    function deletePriceItem(id) {
+      if (!confirm("Удалить услугу из прайса?")) return;
+      state.priceList = state.priceList.filter(i => i.id !== id);
+      state.priceDirty = true;
+      persist();
+      renderPriceEditor();
+    }
+
+    function createAndSharePricePDF() {
+      const active = state.priceList.filter(i => i.active !== false);
+      if (active.length === 0) { toast("Нет активных позиций в прайсе"); return; }
+
+      const dateStr = new Date().toLocaleDateString("ru-RU");
+      const body = [[
+        { text: "Категория", bold: true },
+        { text: "Наименование работ", bold: true },
+        { text: "Ед.", bold: true },
+        { text: "Цена (₽)", bold: true, alignment: "right" }
+      ]];
+
+      active.forEach(item => {
+        body.push([
+          item.category || "",
+          item.name,
+          item.unit,
+          { text: item.price.toLocaleString("ru-RU"), alignment: "right" }
+        ]);
+      });
+
+      const docDef = {
+        content: [
+          { text: "Прайс-лист на электромонтажные работы", style: "header" },
+          { text: `Актуален на ${dateStr}`, style: "sub" },
+          buildExecutorHeaderBlock(),
+          { table: { headerRows: 1, widths: [75, "*", 35, 65], body }, layout: "lightHorizontalLines" }
+        ],
+        defaultStyle: { font: "Roboto", fontSize: 10 },
+        styles: {
+          header: { fontSize: 15, bold: true },
+          sub: { fontSize: 10, color: "#555555", margin: [0, 2, 0, 4] }
+        }
+      };
+
+      sharePdfMake(docDef, `Прайс-лист_${dateStr}.pdf`, "Прайс-лист на электромонтажные работы");
+    }
+
+    function sharePdfMake(docDef, fileName, title) {
+      if (typeof pdfMake === "undefined") {
+        toast("Библиотека PDF еще не загружена. Откройте приложение один раз с интернетом.");
+        return;
+      }
+      pdfMake.createPdf(docDef).getBlob(async (blob) => {
+        const file = new File([blob], fileName, { type: "application/pdf" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title });
+            return;
+          } catch (e) {
+            if (e.name === "AbortError") return;
+          }
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      });
+    }
+
+    // --- ВКЛАДКА 3: СИНХРОНИЗАЦИЯ ---
+    function saveConfig() {
+      state.config.url = document.getElementById("cfgUrl").value.trim();
+      state.config.key = document.getElementById("cfgKey").value.trim();
+      persist();
+      toast("Настройки сохранены");
+    }
+
+    function updateSyncUI() {
+      document.getElementById("cfgUrl").value = state.config.url || "";
+      document.getElementById("cfgKey").value = state.config.key || "";
+
+      const badge = document.getElementById("syncBadge");
+      const pending = state.queue.length + (state.priceDirty ? 1 : 0);
+      if (pending > 0) {
+        badge.textContent = `В очереди: ${pending}`;
+        badge.className = "badge warn";
+      } else if (state.lastSync) {
+        badge.textContent = "Синхронизировано";
+        badge.className = "badge ok";
+      } else {
+        badge.textContent = "Нет синхронизации";
+        badge.className = "badge";
+      }
+
+      document.getElementById("syncInfo").textContent =
+        `Документов в очереди: ${state.queue.length}. ` +
+        `Правки прайса с телефона: ${state.priceDirty ? "есть" : "нет"}. ` +
+        `Последняя синхронизация: ${state.lastSync ? new Date(state.lastSync).toLocaleString("ru-RU") : "еще не выполнялась"}.`;
+
+      const histEl = document.getElementById("historyList");
+      if (state.history.length > 0) {
+        histEl.innerHTML = state.history.map(h => `
+          <div style="padding:8px 0;border-bottom:1px solid var(--border);color:var(--text);">
+            <strong>${escapeHtml(h.type)} ${escapeHtml(h.id)}</strong> (${escapeHtml(h.date)}) — <strong>${fmtMoney(h.grandTotal)}</strong><br/>
+            <span style="color:var(--muted);font-size:12px;">${escapeHtml(h.client || "Без указания клиента")}</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    async function syncWithGoogle() {
+      if (!state.config.url || !state.config.key) {
+        toast("Сначала укажите URL и пароль");
+        return;
+      }
+      if (!navigator.onLine) {
+        toast("Нет подключения к интернету");
+        return;
+      }
+
+      toast("Синхронизация...");
+      try {
+        if (state.queue.length > 0 || state.priceDirty) {
+          const payload = {
+            apiKey: state.config.key,
+            documents: state.queue,
+            priceList: state.priceDirty ? state.priceList : []
+          };
+          const postRes = await fetch(state.config.url, {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          const postData = await postRes.json();
+          if (!postData.ok) throw new Error(postData.error || "Ошибка сохранения");
+
+          const savedSet = new Set(postData.savedDocs || []);
+          state.queue = state.queue.filter(d => !savedSet.has(d.id));
+          if (postData.priceUpdated) state.priceDirty = false;
+        }
+
+        const sep = state.config.url.includes("?") ? "&" : "?";
+        const getRes = await fetch(`${state.config.url}${sep}apiKey=${encodeURIComponent(state.config.key)}`);
+        const getData = await getRes.json();
+        if (!getData.ok) throw new Error(getData.error || "Ошибка загрузки");
+
+        state.settings = getData.settings || state.settings;
+        state.priceList = getData.priceList || [];
+        state.lastSync = new Date().toISOString();
+        persist();
+        renderDocWorks();
+        renderPriceEditor();
+        toast("Синхронизация завершена");
+      } catch (err) {
+        toast("Ошибка: " + err.message);
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || "").replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[s]);
+    }
+
+    renderDocWorks();
+    renderMaterials();
+    recalcTotals();
+    updateSyncUI();
+  </script>
+</body>
+</html>
