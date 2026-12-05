@@ -1,4 +1,4 @@
-const CACHE_NAME = "electro-pwa-v1";
+const CACHE_NAME = "electro-pwa-v2";
 const ASSETS = [
   "./",
   "./index.html",
@@ -24,7 +24,6 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  // Запросы к Google Apps Script не кэшируем
   if (event.request.url.includes("script.google.com")) return;
 
   event.respondWith(
